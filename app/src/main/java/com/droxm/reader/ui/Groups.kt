@@ -55,6 +55,7 @@ import androidx.compose.ui.window.Dialog
 import com.droxm.reader.ReaderViewModel
 import com.droxm.reader.data.Book
 import com.droxm.reader.data.Group
+import com.droxm.reader.data.NaturalOrder
 
 /** Colores de grupo. Todos admiten texto blanco encima. */
 private val groupPalette: List<Pair<String, Int>> = listOf(
@@ -206,7 +207,7 @@ fun BookPickerDialog(
     // Primero los del mismo estante.
     val candidates = remember(group, allBooks) {
         allBooks.filterNot { it.parent == group.uri }
-            .sortedWith(compareBy<Book> { it.shelf != group.shelf }.thenBy { it.title.lowercase() })
+            .sortedWith(compareBy<Book> { it.shelf != group.shelf }.thenBy(NaturalOrder) { it.title })
     }
     var selected by rememberSaveable { mutableStateOf(emptyList<String>()) }
     val chosen = candidates.filter { it.path in selected }

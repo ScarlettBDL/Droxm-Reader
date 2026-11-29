@@ -121,7 +121,7 @@ class Library(context: Context, private val tree: Uri) {
                 entry.isPdf -> books += entry.toBook(rootUri, "", "", "")
             }
         }
-        return LibraryContent(shelves.sortedBy { it.name.lowercase() }, groups, books)
+        return LibraryContent(shelves.sortedWith(compareBy(NaturalOrder) { it.name }), groups, books)
     }
 
     private fun nameTaken(folder: Uri, name: String, except: Uri? = null) =

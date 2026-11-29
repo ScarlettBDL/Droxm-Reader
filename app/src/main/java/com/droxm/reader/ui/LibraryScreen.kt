@@ -58,6 +58,7 @@ import androidx.compose.ui.unit.sp
 import com.droxm.reader.ReaderViewModel
 import com.droxm.reader.data.Book
 import com.droxm.reader.data.Group
+import com.droxm.reader.data.NaturalOrder
 import com.droxm.reader.data.Progress
 import com.droxm.reader.data.Shelf
 import com.droxm.reader.data.SortMode
@@ -184,7 +185,7 @@ private fun TopBar(model: ReaderViewModel, chooseFolder: () -> Unit, show: (Libr
 }
 
 private fun bookOrder(sort: SortMode, progress: Map<String, Progress>): Comparator<Book> {
-    val byName = compareBy<Book> { it.title.lowercase() }
+    val byName = compareBy<Book, String>(NaturalOrder) { it.title }
     return when (sort) {
         SortMode.NAME -> byName
         SortMode.NEWEST -> compareByDescending<Book> { it.modified }.then(byName)
@@ -206,7 +207,7 @@ private fun Bookcase(model: ReaderViewModel, show: (LibraryDialog) -> Unit) {
             val order = bookOrder(sort, progress)
             val byShelf = content.books.groupBy { it.shelf }
             val byFolder = content.books.groupBy { it.parent }
-            val groups = content.groups.sortedBy { it.name.lowercase() }.groupBy { it.shelf }
+            val groups = content.groups.sortedWith(compareBy(NaturalOrder) { it.name }).groupBy { it.shelf }
             buildList<ShelfRow> {
                 fun addShelf(name: String, shelf: Shelf?) {
                     val books = byShelf[name].orEmpty()
