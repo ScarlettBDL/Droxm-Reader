@@ -10,6 +10,7 @@ import androidx.compose.runtime.setValue
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.droxm.reader.data.Book
+import com.droxm.reader.data.Group
 import com.droxm.reader.data.Library
 import com.droxm.reader.data.LibraryContent
 import com.droxm.reader.data.Progress
@@ -18,6 +19,7 @@ import com.droxm.reader.data.Shelf
 import com.droxm.reader.data.SortMode
 import com.droxm.reader.pdf.PdfDocument
 import com.droxm.reader.ui.ReaderTheme
+import java.io.IOException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -50,6 +52,11 @@ class ReaderViewModel(app: Application) : AndroidViewModel(app) {
     var volumeKeys by mutableStateOf(settings.volumeKeys)
         private set
 
+    var groupColors by mutableStateOf(settings.allGroupColors())
+        private set
+    /** Ruta del grupo desplegado; sigue abierto al volver de leer. */
+    var openGroupPath by mutableStateOf<String?>(null)
+
     var reading by mutableStateOf<Reading?>(null)
         private set
     var page by mutableIntStateOf(0)
@@ -73,7 +80,10 @@ class ReaderViewModel(app: Application) : AndroidViewModel(app) {
         if (previous != null && previous != uri) {
             runCatching { resolver.releasePersistableUriPermission(previous, flags) }
             settings.clearProgress()
+            settings.clearGroupColors()
             progress = emptyMap()
+            groupColors = emptyMap()
+            openGroupPath = null
         }
         settings.folder = uri
         folder = uri
@@ -84,22 +94,73 @@ class ReaderViewModel(app: Application) : AndroidViewModel(app) {
 
     fun refresh() = fileTask(null) { }
 
-    fun renameBook(book: Book, title: String) = fileTask("No se pudo cambiar el nombre") { library ->
-        val name = library.renameBook(book, title)
-        val key = if (book.shelf.isEmpty()) name else "${book.shelf}/$name"
-        settings.moveProgress(book.key, key)
+    fun renameBook(book: Book, title: String) = fileTask("No se pudo cambiar el nombre") {
+        settings.moveProgress(book.path, it.renameBook(book, title))
     }
 
-    fun moveBook(book: Book, shelf: String) = fileTask("No se pudo mover el PDF") { library ->
-        library.moveBook(book, shelf)
-        val key = if (shelf.isEmpty()) book.fileName else "$shelf/${book.fileName}"
-        settings.moveProgress(book.key, key)
+    fun moveToShelf(book: Book, shelf: String) = fileTask("No se pudo mover el PDF") {
+        settings.moveProgress(book.path, it.moveToShelf(book, shelf))
+    }
+
+    fun addToGroup(books: List<Book>, group: Group) = fileTask("No se pudo agregar al grupo") {
+        moveAll(it, books, group)
+    }
+
+    /** Crea un grupo en el estante del libro, lo mete adentro y lo deja abierto. */
+    fun createGroup(book: Book, name: String) = fileTask("No se pudo crear el grupo") { library ->
+        val group = library.createGroup(book.shelf, name)
+        try {
+            settings.moveProgress(book.path, library.moveToGroup(book, group))
+        } catch (e: Exception) {
+            runCatching { library.deleteGroupIfEmpty(group) }
+            throw e
+        }
+        openGroupPath = group.path
+    }
+
+    fun renameGroup(group: Group, name: String) = fileTask("No se pudo renombrar el grupo") {
+        val path = it.renameGroup(group, name)
+        settings.moveFolderData(group.path, path)
+        if (openGroupPath == group.path) openGroupPath = path
+    }
+
+    fun colorGroup(group: Group, color: Int) {
+        settings.setGroupColor(group.path, color)
+        groupColors = settings.allGroupColors()
+    }
+
+    /** Devuelve los libros al estante y borra la carpeta si queda vacía. */
+    fun dissolveGroup(group: Group) = fileTask("No se pudo desarmar el grupo") { library ->
+        val books = library.scan().books.filter { it.path.startsWith("${group.path}/") }
+        var failed = 0
+        books.forEach { book ->
+            try {
+                settings.moveProgress(book.path, library.moveToShelf(book, group.shelf))
+            } catch (e: Exception) {
+                failed++
+            }
+        }
+        if (failed > 0) throw IOException("$failed PDF no se pudieron sacar")
+        if (!library.deleteGroupIfEmpty(group)) {
+            throw IOException("La carpeta tiene otros archivos y se conservó")
+        }
+        settings.removeGroupColor(group.path)
+        openGroupPath = null
+    }
+
+    /** Si algún libro falla, igual se intenta con el resto. */
+    private fun moveAll(library: Library, books: List<Book>, group: Group) {
+        val errors = books.mapNotNull { book ->
+            runCatching { settings.moveProgress(book.path, library.moveToGroup(book, group)) }
+                .exceptionOrNull()?.let { "${book.title} (${it.message})" }
+        }
+        if (errors.isNotEmpty()) throw IOException(errors.joinToString(", "))
     }
 
     fun createShelf(name: String) = fileTask("No se pudo crear el estante") { it.createShelf(name) }
 
     fun renameShelf(shelf: Shelf, name: String) = fileTask("No se pudo renombrar el estante") {
-        settings.moveShelfProgress(shelf.name, it.renameShelf(shelf, name))
+        settings.moveFolderData(shelf.name, it.renameShelf(shelf, name))
     }
 
     /** Ejecuta un cambio en disco (de a uno) y vuelve a leer la biblioteca. */
@@ -122,6 +183,7 @@ class ReaderViewModel(app: Application) : AndroidViewModel(app) {
                         scanned.onSuccess { content = it }
                         folderError = scanned.isFailure
                         progress = settings.allProgress()
+                        groupColors = settings.allGroupColors()
                     }
                 } finally {
                     busy = false
@@ -140,7 +202,7 @@ class ReaderViewModel(app: Application) : AndroidViewModel(app) {
                     document.close()
                     message = "Ese PDF no tiene páginas"
                 } else {
-                    page = (progress[book.key]?.page ?: 0).coerceIn(0, document.pageCount - 1)
+                    page = (progress[book.path]?.page ?: 0).coerceIn(0, document.pageCount - 1)
                     reading = Reading(book, document)
                     saveProgress()
                 }
@@ -170,8 +232,8 @@ class ReaderViewModel(app: Application) : AndroidViewModel(app) {
     private fun saveProgress() {
         val current = reading ?: return
         val value = Progress(page, current.document.pageCount, System.currentTimeMillis())
-        settings.saveProgress(current.book.key, value)
-        progress = progress + (current.book.key to value)
+        settings.saveProgress(current.book.path, value)
+        progress = progress + (current.book.path to value)
     }
 
     fun closeBook() {

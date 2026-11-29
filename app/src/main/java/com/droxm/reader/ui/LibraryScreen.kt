@@ -23,6 +23,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.material3.AlertDialog
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.DropdownMenu
@@ -56,6 +57,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.droxm.reader.ReaderViewModel
 import com.droxm.reader.data.Book
+import com.droxm.reader.data.Group
 import com.droxm.reader.data.Progress
 import com.droxm.reader.data.Shelf
 import com.droxm.reader.data.SortMode
@@ -70,6 +72,26 @@ private sealed interface LibraryDialog {
     data class RenameBook(val book: Book) : LibraryDialog
     data class MoveBook(val book: Book) : LibraryDialog
     data class RenameShelf(val shelf: Shelf) : LibraryDialog
+    data class NewGroup(val book: Book) : LibraryDialog
+    data class PickGroup(val book: Book) : LibraryDialog
+    data class RenameGroup(val group: Group) : LibraryDialog
+    data class ColorGroup(val group: Group) : LibraryDialog
+    data class AddBooks(val group: Group) : LibraryDialog
+    data class DissolveGroup(val group: Group) : LibraryDialog
+}
+
+/** Lo que se apoya en una tabla: un libro suelto o un grupo. */
+private sealed interface ShelfItem {
+    data class Single(val book: Book) : ShelfItem
+    data class Folder(val group: Group, val books: List<Book>) : ShelfItem
+}
+
+private enum class BookAction(val label: String) {
+    RENAME("Cambiar nombre"),
+    NEW_GROUP("Crear grupo"),
+    TO_GROUP("Agregar a un grupo"),
+    LEAVE_GROUP("Sacar del grupo"),
+    TO_SHELF("Mover a otro estante"),
 }
 
 private sealed interface ShelfRow {
@@ -79,7 +101,7 @@ private sealed interface ShelfRow {
         override val id get() = "h:$name"
     }
 
-    data class Books(override val id: String, val books: List<Book>) : ShelfRow
+    data class Items(override val id: String, val items: List<ShelfItem>) : ShelfRow
 }
 
 @Composable
@@ -105,7 +127,7 @@ fun LibraryScreen(model: ReaderViewModel) {
                     "Elegir otra carpeta", chooseFolder,
                 )
                 content == null -> Unit
-                content.books.isEmpty() && content.shelves.isEmpty() -> EmptyState(
+                content.books.isEmpty() && content.shelves.isEmpty() && content.groups.isEmpty() -> EmptyState(
                     "La carpeta está vacía. Copiá tus PDFs ahí y volvé a la app.",
                     "Actualizar", model::refresh,
                 )
@@ -113,6 +135,24 @@ fun LibraryScreen(model: ReaderViewModel) {
             }
         }
         Message(model, Modifier.align(Alignment.BottomCenter))
+    }
+
+    val content = model.content
+    val openGroup = content?.groups?.firstOrNull { it.path == model.openGroupPath }
+    if (content != null && openGroup != null) {
+        val books = remember(content, openGroup, model.sort, model.progress) {
+            content.books.filter { it.parent == openGroup.uri }
+                .sortedWith(bookOrder(model.sort, model.progress))
+        }
+        GroupWindow(
+            model, openGroup, books,
+            onDismiss = { model.openGroupPath = null },
+            onAdd = { dialog = LibraryDialog.AddBooks(openGroup) },
+            onRename = { dialog = LibraryDialog.RenameGroup(openGroup) },
+            onColor = { dialog = LibraryDialog.ColorGroup(openGroup) },
+            onDissolve = { dialog = LibraryDialog.DissolveGroup(openGroup) },
+            onBookMenu = { dialog = LibraryDialog.BookMenu(it) },
+        )
     }
 
     Dialogs(model, dialog) { dialog = it }
@@ -143,6 +183,15 @@ private fun TopBar(model: ReaderViewModel, chooseFolder: () -> Unit, show: (Libr
     }
 }
 
+private fun bookOrder(sort: SortMode, progress: Map<String, Progress>): Comparator<Book> {
+    val byName = compareBy<Book> { it.title.lowercase() }
+    return when (sort) {
+        SortMode.NAME -> byName
+        SortMode.NEWEST -> compareByDescending<Book> { it.modified }.then(byName)
+        SortMode.RECENT -> compareByDescending<Book> { progress[it.path]?.openedAt ?: 0L }.then(byName)
+    }
+}
+
 @Composable
 private fun Bookcase(model: ReaderViewModel, show: (LibraryDialog) -> Unit) {
     val content = model.content ?: return
@@ -154,25 +203,28 @@ private fun Bookcase(model: ReaderViewModel, show: (LibraryDialog) -> Unit) {
         val progress = model.progress
         val sort = model.sort
         val rows = remember(content, sort, progress, columns, collapsed) {
-            val byName = compareBy<Book> { it.title.lowercase() }
-            val order = when (sort) {
-                SortMode.NAME -> byName
-                SortMode.NEWEST -> compareByDescending<Book> { it.modified }.then(byName)
-                SortMode.RECENT ->
-                    compareByDescending<Book> { progress[it.key]?.openedAt ?: 0L }.then(byName)
-            }
-            val grouped = content.books.groupBy { it.shelf }
+            val order = bookOrder(sort, progress)
+            val byShelf = content.books.groupBy { it.shelf }
+            val byFolder = content.books.groupBy { it.parent }
+            val groups = content.groups.sortedBy { it.name.lowercase() }.groupBy { it.shelf }
             buildList<ShelfRow> {
                 fun addShelf(name: String, shelf: Shelf?) {
-                    val books = grouped[name].orEmpty().sortedWith(order)
+                    val books = byShelf[name].orEmpty()
                     add(ShelfRow.Header(name, shelf, books.size))
                     if (name in collapsed) return
-                    if (books.isEmpty()) add(ShelfRow.Books("r:$name:0", emptyList()))
-                    books.chunked(columns).forEachIndexed { index, chunk ->
-                        add(ShelfRow.Books("r:$name:$index", chunk))
+                    // Primero los grupos y después los libros sueltos.
+                    val folders = groups[name].orEmpty().map { group ->
+                        ShelfItem.Folder(group, byFolder[group.uri].orEmpty().sortedWith(order))
+                    }
+                    val singles = books.filter { it.group.isEmpty() }.sortedWith(order)
+                        .map { ShelfItem.Single(it) }
+                    val onShelf: List<ShelfItem> = folders + singles
+                    if (onShelf.isEmpty()) add(ShelfRow.Items("r:$name:0", emptyList()))
+                    onShelf.chunked(columns).forEachIndexed { index, chunk ->
+                        add(ShelfRow.Items("r:$name:$index", chunk))
                     }
                 }
-                if ("" in grouped) addShelf("", null)
+                if ("" in byShelf || "" in groups) addShelf("", null)
                 content.shelves.forEach { addShelf(it.name, it) }
             }
         }
@@ -204,7 +256,7 @@ private fun Bookcase(model: ReaderViewModel, show: (LibraryDialog) -> Unit) {
                         }
                     }
 
-                    is ShelfRow.Books -> ShelfOfBooks(model, row.books, columns, show)
+                    is ShelfRow.Items -> ShelfBoard(model, row.items, columns, show)
                 }
             }
         }
@@ -213,9 +265,9 @@ private fun Bookcase(model: ReaderViewModel, show: (LibraryDialog) -> Unit) {
 
 /** Una fila de libros apoyada sobre una tabla de madera. */
 @Composable
-private fun ShelfOfBooks(
+private fun ShelfBoard(
     model: ReaderViewModel,
-    books: List<Book>,
+    items: List<ShelfItem>,
     columns: Int,
     show: (LibraryDialog) -> Unit,
 ) {
@@ -225,17 +277,23 @@ private fun ShelfOfBooks(
             horizontalArrangement = Arrangement.spacedBy(14.dp),
             verticalAlignment = Alignment.Bottom,
         ) {
-            if (books.isEmpty()) {
+            if (items.isEmpty()) {
                 Text("Estante vacío", Modifier.weight(1f).padding(vertical = 24.dp), textAlign = TextAlign.Center)
             } else {
-                books.forEach { book ->
-                    BookCover(
-                        book, model.progress[book.key], Modifier.weight(1f),
-                        onClick = { model.open(book) },
-                        onLongClick = { show(LibraryDialog.BookMenu(book)) },
-                    )
+                items.forEach { item ->
+                    when (item) {
+                        is ShelfItem.Single -> BookCover(
+                            item.book, model.progress[item.book.path], Modifier.weight(1f),
+                            onClick = { model.open(item.book) },
+                            onLongClick = { show(LibraryDialog.BookMenu(item.book)) },
+                        )
+                        is ShelfItem.Folder -> GroupTile(
+                            item.group, item.books, model.colorOf(item.group), Modifier.weight(1f),
+                            onClick = { model.openGroupPath = item.group.path },
+                        )
+                    }
                 }
-                repeat(columns - books.size) { Spacer(Modifier.weight(1f)) }
+                repeat(columns - items.size) { Spacer(Modifier.weight(1f)) }
             }
         }
         Box(
@@ -246,19 +304,25 @@ private fun ShelfOfBooks(
     }
 }
 
+@Composable
+fun rememberCover(book: Book): Bitmap? {
+    val context = LocalContext.current.applicationContext
+    val cover by produceState<Bitmap?>(null, book.uri, book.size, book.modified) {
+        value = Covers.load(context, book)
+    }
+    return cover
+}
+
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun BookCover(
+fun BookCover(
     book: Book,
     progress: Progress?,
     modifier: Modifier,
     onClick: () -> Unit,
     onLongClick: () -> Unit,
 ) {
-    val context = LocalContext.current.applicationContext
-    val cover by produceState<Bitmap?>(null, book.uri, book.size, book.modified) {
-        value = Covers.load(context, book)
-    }
+    val cover = rememberCover(book)
     Column(modifier.combinedClickable(onClick = onClick, onLongClick = onLongClick)) {
         Text(
             book.title,
@@ -277,12 +341,11 @@ private fun BookCover(
                 .background(MaterialTheme.colorScheme.primary),
             contentAlignment = Alignment.Center,
         ) {
-            val image = cover
-            if (image == null) {
+            if (cover == null) {
                 Text("PDF", color = MaterialTheme.colorScheme.onPrimary, fontWeight = FontWeight.Bold)
             } else {
                 Image(
-                    image.asImageBitmap(), contentDescription = book.title,
+                    cover.asImageBitmap(), contentDescription = book.title,
                     Modifier.fillMaxSize(), contentScale = ContentScale.Crop,
                 )
             }
@@ -330,14 +393,54 @@ private fun Dialogs(model: ReaderViewModel, dialog: LibraryDialog?, show: (Libra
             "Ordenar por", SortMode.entries, { it.label }, close, selected = model.sort,
         ) { model.chooseSort(it) }
         LibraryDialog.Theme -> ThemeDialog(model.theme, close, model::chooseTheme)
-        is LibraryDialog.BookMenu -> OptionsDialog(
-            dialog.book.title, listOf("Cambiar nombre", "Mover a otro estante"), { it }, close,
-        ) {
-            show(
-                if (it == "Cambiar nombre") LibraryDialog.RenameBook(dialog.book)
-                else LibraryDialog.MoveBook(dialog.book),
-            )
+        is LibraryDialog.BookMenu -> {
+            val book = dialog.book
+            val hasGroups = model.content?.groups.orEmpty()
+                .any { it.shelf == book.shelf && it.uri != book.parent }
+            val options = buildList {
+                add(BookAction.RENAME)
+                if (book.group.isEmpty()) add(BookAction.NEW_GROUP)
+                if (hasGroups) add(BookAction.TO_GROUP)
+                if (book.group.isNotEmpty()) add(BookAction.LEAVE_GROUP)
+                add(BookAction.TO_SHELF)
+            }
+            OptionsDialog(book.title, options, { it.label }, close) {
+                when (it) {
+                    BookAction.RENAME -> show(LibraryDialog.RenameBook(book))
+                    BookAction.NEW_GROUP -> show(LibraryDialog.NewGroup(book))
+                    BookAction.TO_GROUP -> show(LibraryDialog.PickGroup(book))
+                    BookAction.LEAVE_GROUP -> model.moveToShelf(book, book.shelf)
+                    BookAction.TO_SHELF -> show(LibraryDialog.MoveBook(book))
+                }
+            }
         }
+        is LibraryDialog.NewGroup -> TextDialog("Crear grupo", "Nuevo grupo", "Crear", close) {
+            model.createGroup(dialog.book, it)
+        }
+        is LibraryDialog.PickGroup -> OptionsDialog(
+            "Agregar a un grupo",
+            model.content?.groups.orEmpty()
+                .filter { it.shelf == dialog.book.shelf && it.uri != dialog.book.parent },
+            { it.name }, close,
+        ) { model.addToGroup(listOf(dialog.book), it) }
+        is LibraryDialog.RenameGroup -> TextDialog("Renombrar grupo", dialog.group.name, "Guardar", close) {
+            model.renameGroup(dialog.group, it)
+        }
+        is LibraryDialog.ColorGroup -> GroupColorDialog(model.colorOf(dialog.group), close) {
+            model.colorGroup(dialog.group, it)
+        }
+        is LibraryDialog.AddBooks -> BookPickerDialog(dialog.group, model.content?.books.orEmpty(), close) {
+            model.addToGroup(it, dialog.group)
+        }
+        is LibraryDialog.DissolveGroup -> AlertDialog(
+            onDismissRequest = close,
+            title = { Text("¿Desarmar ${dialog.group.name}?") },
+            text = { Text("Los PDFs vuelven al estante. No se borra ninguno.") },
+            confirmButton = {
+                TextButton(onClick = { close(); model.dissolveGroup(dialog.group) }) { Text("Desarmar") }
+            },
+            dismissButton = { TextButton(onClick = close) { Text("Cancelar") } },
+        )
         is LibraryDialog.RenameBook -> TextDialog("Cambiar nombre", dialog.book.title, "Guardar", close) {
             model.renameBook(dialog.book, it)
         }
@@ -350,7 +453,7 @@ private fun Dialogs(model: ReaderViewModel, dialog: LibraryDialog?, show: (Libra
                 }
             } else {
                 OptionsDialog("Mover a", targets, { it.ifEmpty { "Sueltos" } }, close) {
-                    model.moveBook(dialog.book, it)
+                    model.moveToShelf(dialog.book, it)
                 }
             }
         }

@@ -56,9 +56,26 @@ class Settings(context: Context) {
         editor.apply()
     }
 
-    /** Conserva el progreso de todos los libros de un estante renombrado. */
-    fun moveShelfProgress(from: String, to: String) {
+    private val colors = context.getSharedPreferences("colores", Context.MODE_PRIVATE)
+
+    /** Color de cada grupo (ARGB), por ruta. */
+    fun allGroupColors(): Map<String, Int> =
+        colors.all.mapNotNull { (key, value) -> (value as? Int)?.let { key to it } }.toMap()
+
+    fun setGroupColor(path: String, color: Int) = colors.edit().putInt(path, color).apply()
+
+    fun removeGroupColor(path: String) = colors.edit().remove(path).apply()
+
+    fun clearGroupColors() = colors.edit().clear().apply()
+
+    /** Conserva progreso y colores de todo lo que había dentro de una carpeta renombrada. */
+    fun moveFolderData(from: String, to: String) {
         progress.all.keys.filter { it.startsWith("$from/") }
-            .forEach { moveProgress(it, "$to/${it.removePrefix("$from/")}") }
+            .forEach { moveProgress(it, to + it.removePrefix(from)) }
+        allGroupColors().filterKeys { it == from || it.startsWith("$from/") }
+            .forEach { (path, color) ->
+                removeGroupColor(path)
+                setGroupColor(to + path.removePrefix(from), color)
+            }
     }
 }
